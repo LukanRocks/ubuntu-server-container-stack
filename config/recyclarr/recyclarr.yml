@@ -1,0 +1,286 @@
+# yaml-language-server: $schema=https://schemas.recyclarr.dev/v8/config-schema.json
+#
+# Quality profiles and quality-size limits for Radarr and Sonarr, pushed by the recyclarr
+# container (compose/arr/recyclarr.yaml). Keeping them here instead of in each app's SQLite
+# database is the whole point: `recyclarr sync` is idempotent, so this file is the source of
+# truth and the apps are disposable.
+#
+# Target: 1080p, size-capped, as the default for everything. A second `2160p` profile is
+# assigned by hand to titles worth keeping permanently. No anime, no remuxes, no disc images.
+#
+# HOW THE DOWNGRADE WORKS, because it is not obvious and it is easy to break:
+# Radarr/Sonarr compare a candidate release against the file on disk by its *index in the
+# profile* (UpgradableSpecification.cs). A release that ranks lower is rejected outright,
+# before custom format scores are even read. So the only way to replace a 2160p remux with a
+# 1080p encode is to make the remux rank BELOW 1080p. Any quality not listed under
+# `qualities:` is disabled and sorted beneath everything that is listed — so simply omitting
+# Remux-2160p, BR-DISK, Raw-HD, Unknown, CAM and friends is what makes them replaceable.
+# Omission is the mechanism. Adding them back would strand those files forever.
+#
+# AND `until_quality` IS A FLOOR, NOT A TARGET. It decides whether the app bothers replacing a
+# file at all. It does not decide what gets grabbed — rank does. So Bluray-1080p stays the
+# preferred pick for every new download even though the floor sits six rows below it.
+#
+# Deliberately NOT here:
+#   - custom formats. Nothing in the current goals needs CF scoring, both apps have zero
+#     today, and the quality ordering plus the size caps below already deliver the result.
+#     Add them later as a separate, deliberate change if release-group preferences matter.
+#   - naming formats. Recyclarr v8 can manage them (media-naming-*.json in the schema), but
+#     Sonarr currently has renameEpisodes: false and a non-standard seriesFolderFormat, and
+#     changing either would rename the existing library. Out of scope here on purpose.
+#
+# Settings this file CANNOT reach — they live in each app's UI/API:
+#   recycle bin path and cleanup days, minimumFreeSpaceWhenImporting, indexer maximum size.
+#   Note there is deliberately NO global indexer maximum size: it is app-wide and would cap
+#   the 2160p profile too. The caps below are per quality tier, which is why both profiles
+#   can coexist.
+
+radarr:
+  movies:
+    # gluetun's address, not Radarr's. Radarr runs with network_mode: service:gluetun and has
+    # no interface of its own, so from traefik-proxy the tenant answers on gluetun's IP.
+    # See "Addressing between services" in docs/network.md.
+    base_url: http://gluetun:7878
+    api_key: !env_var RADARR_API_KEY # secrets/recyclarr_secrets
+
+    # THE SIZE CAP. The TRaSH `movie` definition only sets minimums — it leaves every max at
+    # 2000 MB/min, which is no cap at all. Sizes are MB per minute of runtime, so a cap is
+    # really a bitrate cap and scales with the film's length, which is what we want.
+    #   70 MB/min  ->  90 min 6.3 GB | 120 min 8.4 GB | 150 min 10.5 GB
+    #   45 MB/min  ->  90 min 4.0 GB | 120 min 5.4 GB | 150 min  6.8 GB
+    #   25 MB/min  ->  90 min 2.3 GB | 120 min 3.0 GB | 150 min  3.8 GB
+    #
+    # `min` is the important one, and it is NOT just a formality. It is the only thing standing
+    # between you and a bad automatic grab, because RSS Sync and a deliberate search behave
+    # completely differently:
+    #   - a search fetches every candidate, scores them, and weights toward `preferred`
+    #   - RSS Sync evaluates releases one at a time as they appear and takes the first one that
+    #     is merely ACCEPTABLE — it has no concept of "best available"
+    # So whatever `min` permits is what RSS will eventually hand you. Evidence from 2026-11-04:
+    # with min at 12.5, RSS grabbed a 1.89 GB WEBRip of Resident Evil (20 MB/min) over an
+    # 11.08 GB 2160p file, and a hand-picked Pulp Fiction came in at 2.77 GB (18 MB/min).
+    # Meanwhile deliberate searches on the same profile landed at 44, 56 and 60 MB/min.
+    # min is therefore 25 — above both bad cases, below every good one.
+    #
+    # THE MINIMUMS ARE PER TIER, AND THAT IS THE WHOLE POINT. Measured across 227 candidate
+    # releases for the titles in this library on 2026-11-04:
+    #     Bluray-1080p  median 40 MB/min   (58 of 117 candidates >= 40)
+    #     WEB 1080p     median 24 MB/min   (30 of 110 candidates >= 40)
+    # Disc rips are naturally richer than web releases, so one global minimum is the wrong
+    # shape: set it high enough for Bluray and no new film can be grabbed at all until a disc
+    # appears months later; set it low enough for WEB and lean Bluray rips slip through on
+    # catalogue titles where much better exists.
+    #
+    # Hence Bluray 40 / WEB+HDTV 20. The cascade then falls out of the rank order for free:
+    # the accepted set is {Blurays >= 40} u {WEB >= 20}, and because Bluray-1080p is rank 0 and
+    # WEB 1080p rank 1, Radarr's comparer takes a qualifying Bluray when one exists and the
+    # best WEB otherwise. So a catalogue film gets a proper disc rip, a new release still
+    # arrives promptly as WEB, and a title with nothing decent anywhere grabs nothing — which
+    # beats grabbing junk.
+    #
+    # `preferred` is only a weak hint, NOT a guarantee: Radarr's DownloadDecisionComparer sorts
+    # by quality rank, then custom format score, then indexer priority, then PEER COUNT, and
+    # only then by closeness to preferred size. A heavily-seeded lean release therefore beats a
+    # lightly-seeded rich one before size is considered at all. That is exactly how a 2.86 GB
+    # Furious 7 and a 3.75 GB Mission: Impossible were auto-grabbed while `preferred` was 45.
+    # `min` is the hard gate and the only reliable lever. Raise min, not preferred.
+    #
+    # Note also that `min` is raised from the guide's ~50.8 for Bluray-1080p in the other
+    # direction: against a max of 70 the guide minimum leaves a window too narrow to match.
+    quality_definition:
+      type: movie
+      qualities:
+        - name: Bluray-1080p
+          min: 40 # 120 min -> at least 4.8 GB; a disc rip leaner than this is a bad encode
+          preferred: 55
+          max: 70
+        # 30, not 20. Mass-distributed lean WEBRips cluster at 20-24 MB/min with enormous
+        # seeder counts, and because peers outrank size in the comparer they win: at min 20 a
+        # 3.19 GB / 22 MB/min WEBRip of Spider-Man (3896 seeders) beat a 9.65 GB / 67 MB/min
+        # AMZN WEB-DL (560 seeders). 30 excludes that band with margin.
+        # Measured across 12 titles: min 30 gave an identical pick to min 20 on 11 of them,
+        # was strictly better on 1 (the Spider-Man case), and strictly worse on none. It only
+        # ever decides titles with NO qualifying Bluray — i.e. new releases — because
+        # Bluray-1080p is rank 0 and wins before size is considered.
+        # 35 is too strict: it pushes poorly-served new titles down to 720p.
+        - name: WEBDL-1080p
+          min: 30 # 120 min -> at least 3.6 GB
+          preferred: 40
+          max: 70
+        - name: WEBRip-1080p
+          min: 30
+          preferred: 40
+          max: 70
+        - name: HDTV-1080p
+          min: 30
+          preferred: 40
+          max: 70
+        # The 2160p tiers are used only by the `2160p` profile below. Capped at 250 MB/min so
+        # they stay *encodes* rather than remuxes: 120 min -> 30 GB, 150 min -> 37 GB. For
+        # scale, the Pulp Fiction remux this replaces runs 542 MB/min, so the cap rejects
+        # remux-grade releases even if an indexer mislabels one as Bluray-2160p.
+        - name: Bluray-2160p
+          min: 25
+          preferred: 150
+          max: 250
+        - name: WEBDL-2160p
+          min: 25
+          preferred: 150
+          max: 250
+        - name: WEBRip-2160p
+          min: 25
+          preferred: 150
+          max: 250
+
+    quality_profiles:
+      # The default. Every movie lives here.
+      - name: 1080p
+        upgrade:
+          allowed: true
+          # The floor sits at the BOTTOM of the acceptable band, not the top. Everything from
+          # Bluray-1080p down to SDTV is at or above it, so those files are never searched for
+          # and never touched. Everything unlisted (Remux-2160p, Bluray-2160p, WEB 2160p,
+          # HDTV-2160p, BR-DISK, Raw-HD, Remux-1080p, Unknown, CAM) ranks below it and gets
+          # replaced with a capped 1080p release. Raising this one line to WEB 1080p would
+          # also re-download all 40 HDTV-1080p files — ~408 GB. Don't, casually.
+          until_quality: HDTV-1080p
+          # The CF half of CutoffNotMet is `score < until_score`. 0 keeps custom format scores
+          # out of upgrade decisions entirely, which is what we want with no CFs defined.
+          until_score: 0
+        min_format_score: 0
+        quality_sort: top
+        qualities: # preference order for NEW grabs, best first
+          - name: Bluray-1080p
+          - name: WEB 1080p
+            qualities: [WEBDL-1080p, WEBRip-1080p]
+          - name: HDTV-1080p
+          # Ranks below here are kept enabled so a title with no 1080p release at all is still
+          # gettable. They sit under the floor, so nothing *existing* at these qualities
+          # survives, but a new grab can fall back to them rather than finding nothing.
+          - name: Bluray-720p
+          - name: WEB 720p
+            qualities: [WEBDL-720p, WEBRip-720p]
+          - name: HDTV-720p
+          - name: Bluray-576p
+          - name: WEBDL-480p
+          - name: SDTV
+          # Remux-1080p is deliberately absent: a real 1080p remux is 20-30 GB and busts the
+          # cap. The one existing file labelled Remux-1080p is 3.5 GB, so it is mislabeled and
+          # gets replaced — no loss.
+
+      # Assigned by hand, per title, to things worth keeping permanently. Climbs to a 2160p
+      # encode and then stops, because until_quality is the top of this list.
+      - name: 2160p
+        upgrade:
+          allowed: true
+          until_quality: Bluray-2160p
+          until_score: 0
+        min_format_score: 0
+        quality_sort: top
+        qualities:
+          - name: Bluray-2160p
+          - name: WEB 2160p
+            qualities: [WEBDL-2160p, WEBRip-2160p]
+          # 1080p stays enabled underneath so a promoted title is still watchable while no
+          # 2160p release exists — and because it ranks below the floor, a promoted title
+          # sitting on a 1080p file is correctly seen as needing an upgrade.
+          - name: Bluray-1080p
+          - name: WEB 1080p
+            qualities: [WEBDL-1080p, WEBRip-1080p]
+          # Remux-2160p, BR-DISK and Raw-HD are absent on purpose: "best quality" here means
+          # a 2160p encode, not an 80 GB remux or a disc image Jellyfin cannot transcode.
+
+sonarr:
+  tv:
+    base_url: http://gluetun:8989 # gluetun's address; see docs/network.md
+    api_key: !env_var SONARR_API_KEY # secrets/recyclarr_secrets
+
+    # Sonarr 4.x stores quality sizes globally rather than per profile, so this is
+    # instance-level. (The per-profile `quality_definition` key only applies from Sonarr v5.)
+    #   70 MB/min -> 22 min 1.5 GB | 45 min 3.2 GB | 60 min 4.2 GB
+    #   45 MB/min -> 22 min 1.0 GB | 45 min 2.0 GB | 60 min 2.7 GB
+    #   15 MB/min -> 22 min 0.3 GB | 45 min 0.7 GB | 60 min 0.9 GB
+    # The library currently averages 1.1-1.9 GB/episode, so this allows modest growth and
+    # caps the tail around 4 GB. Bluray-1080p's guide minimum is lowered for the same reason
+    # as Radarr's, and because the 65 Bluray-1080p files here are x265 re-encodes well under it.
+    #
+    # `min` is 15 here, NOT the 25 used for movies, and the difference is deliberate: TV encodes
+    # genuinely run at lower bitrates than film. Measured against this library's own averages,
+    # WEBDL-1080p episodes sit near 22 MB/min and HDTV-1080p near 24, so a 25 floor would reject
+    # the ordinary WEB-DL releases that new episodes of airing shows arrive as. 15 clears the
+    # junk tier — the 11 WEBRip-1080p files here average 0.47 GB, roughly 9 MB/min — without
+    # blocking normal TV. Raise it only if lean TV grabs actually become a problem.
+    quality_definition:
+      type: series
+      qualities:
+        - name: Bluray-1080p
+          min: 15
+          preferred: 45
+          max: 70
+        - name: WEBDL-1080p
+          min: 15
+          preferred: 45
+          max: 70
+        - name: WEBRip-1080p
+          min: 15
+          preferred: 45
+          max: 70
+        - name: HDTV-1080p
+          min: 15
+          preferred: 45
+          max: 70
+        # 2160p tiers, used only by the `2160p` profile. 150 MB/min -> ~7.5 GB for a 50-minute
+        # episode, so a 10-episode season lands near 75 GB. Lower than Radarr's 250 on purpose:
+        # a season multiplies, a film doesn't.
+        - name: Bluray-2160p
+          min: 20
+          preferred: 100
+          max: 150
+        - name: WEBDL-2160p
+          min: 20
+          preferred: 100
+          max: 150
+        - name: WEBRip-2160p
+          min: 20
+          preferred: 100
+          max: 150
+
+    quality_profiles:
+      # Same ordering and the same floor as Radarr. All 206 existing episode files are
+      # Bluray-1080p, WEBDL-1080p, WEBRip-1080p or HDTV-1080p — every one of them at or above
+      # the floor — so nothing in the TV library is touched. That is the intent: this library
+      # is already clean at 1.2-1.9 GB/episode, there is nothing to reclaim here.
+      - name: 1080p
+        upgrade:
+          allowed: true
+          until_quality: HDTV-1080p
+          until_score: 0
+        min_format_score: 0
+        quality_sort: top
+        qualities:
+          - name: Bluray-1080p
+          - name: WEB 1080p
+            qualities: [WEBDL-1080p, WEBRip-1080p]
+          - name: HDTV-1080p
+          - name: Bluray-720p
+          - name: WEB 720p
+            qualities: [WEBDL-720p, WEBRip-720p]
+          - name: HDTV-720p
+          - name: Bluray-576p
+          - name: WEBDL-480p
+          - name: SDTV
+
+      - name: 2160p
+        upgrade:
+          allowed: true
+          until_quality: Bluray-2160p
+          until_score: 0
+        min_format_score: 0
+        quality_sort: top
+        qualities:
+          - name: Bluray-2160p
+          - name: WEB 2160p
+            qualities: [WEBDL-2160p, WEBRip-2160p]
+          - name: Bluray-1080p
+          - name: WEB 1080p
+            qualities: [WEBDL-1080p, WEBRip-1080p]

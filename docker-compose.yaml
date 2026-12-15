@@ -35,6 +35,7 @@ include:
   - $ARR_DIR/prowlarr.yaml # Indexer manager for the arr apps, routed through gluetun
   - $ARR_DIR/qbittorrent.yaml # Torrent client, routed through gluetun
   - $ARR_DIR/radarr.yaml # Movie library automation, routed through gluetun
+  - $ARR_DIR/recyclarr.yaml # Quality profiles and size limits as code for Sonarr and Radarr
   - $ARR_DIR/sonarr.yaml # TV library automation, routed through gluetun
 
   # Infrastructure

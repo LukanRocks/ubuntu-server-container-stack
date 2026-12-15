@@ -1,0 +1,63 @@
+# Recyclarr keeps Sonarr's and Radarr's quality profiles and quality-size limits in version
+# control instead of in their SQLite databases - https://recyclarr.dev
+# The configuration is config/recyclarr/recyclarr.yml; this container only runs
+# `recyclarr sync` on a schedule and pushes that file into both apps over their APIs.
+#
+# Deliberately NOT a gluetun tenant, unlike the five services next to it. Its only outbound
+# peers are GitHub (it git-clones the TRaSH-Guides repo into /config/resources on every sync)
+# and the two arr HTTP APIs. docs/network.md reserves the tunnel for containers that connect
+# to strangers — trackers, torrent peers — and GitHub is not one. Staying on traefik-proxy
+# also keeps a Surfshark exit that GitHub rate-limits from breaking every sync, and keeps
+# recyclarr out of the "recreate every tenant whenever gluetun is recreated" set.
+#
+# From traefik-proxy, Radarr and Sonarr answer on *gluetun's* address, not their own — the
+# tenants have no address of their own. gluetun auto-inserts `ACCEPT -i eth0 -d 172.18.0.0/16`
+# above its per-port rules, so no FIREWALL_INPUT_PORTS change is needed for this (and adding
+# one would be misleading: that list documents which tenants Traefik fronts).
+
+services:
+  recyclarr:
+    container_name: recyclarr
+    image: ghcr.io/recyclarr/recyclarr:8.8.1
+    restart: unless-stopped
+    depends_on:
+      radarr: # both are gluetun tenants, so this waits on the tunnel transitively
+        condition: service_healthy # syncing into an app that isn't listening yet just errors
+      sonarr:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    env_file: # Password and Secrets only file
+      - $DOCKER_SECRETS_DIR/recyclarr_secrets # Provides RADARR_API_KEY and SONARR_API_KEY, read by the `!env_var` tags in recyclarr.yml. Copied from the <ApiKey> element of data/{radarr,sonarr}/config.xml — rotating an app's API key means editing this file too.
+    environment: # General configurations
+      - TZ=$TZ
+      # Quoted because the value contains spaces: unquoted it is still a valid plain scalar,
+      # but quoting makes it obvious the asterisks are cron fields and not YAML anchors.
+      - "CRON_SCHEDULE=0 5 * * *" # 05:00 local. A sync is idempotent, so nightly is plenty.
+      - RECYCLARR_CREATE_CONFIG=false # never let the entrypoint write a starter config over the mounted one
+      # No PUID/PGID: unlike the linuxserver arr images, this one does not read them. It is
+      # rootless and already runs as 1000:1000 — see `user:` at the bottom.
+    volumes:
+      # /config must be writable: recyclarr keeps profile-rename state in /config/state, its
+      # logs in /config/logs/cli, and a git clone of TRaSH-Guides in /config/resources.
+      - $DOCKER_DATA_DIR/recyclarr:/config:rw
+      # The tracked configuration. recyclarr auto-loads every *.yml in /config/configs, which
+      # is why the whole directory is bound rather than the single file: Docker creates a
+      # missing bind source as a *directory*, and a directory named recyclarr.yml fails in a
+      # way that takes a while to recognise.
+      - $DOCKER_CONFIG_DIR/recyclarr:/config/configs:ro
+    networks:
+      - traefik-proxy # needs Docker DNS to resolve `gluetun`, and egress to GitHub
+    # No ports: nothing ever connects to recyclarr.
+    healthcheck: # no port and no HTTP surface, so all that can be asserted is that cron lives
+      test: ["CMD-SHELL", "pgrep -f supercronic >/dev/null"]
+      interval: 1m
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    # No traefik.* labels: recyclarr is a cron job with no web interface, like flaresolverr.
+    user: 1000:1000 # matches the image's own USER and the owner of data/recyclarr
+    # Cron mode does NOT sync on startup — the entrypoint only starts supercronic. After any
+    # change to recyclarr.yml either wait for 05:00 or run it by hand:
+    #   docker compose run --rm recyclarr sync --preview   # shows the diff, changes nothing
+    #   docker compose run --rm recyclarr sync
