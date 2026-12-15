@@ -132,42 +132,72 @@ last is a true orphan:
    forever until someone looks at it.
 
 That third case is why this list needs an occasional human pass rather than being noise. The
-three entries as of 2026-12-15, one of each kind:
+three entries found on 2026-12-15 were one of each kind, and how each was settled is a useful
+worked example — only the last of the three is still outstanding:
 
 **Will Wright MasterClass — 4.97 GiB, 21 files, never imported.** `Courses/` is a Jellyfin
 library with no arr root folder, so nothing automatic will ever import into it. The existing
 classes follow a `<Instructor> - Teaches <Subject>` folder pattern (Negreanu, Kasparov, Penn &
 Teller, Ivey) and there is no Will Wright folder — it was downloaded and never filed. Since
-`Torrents/` isn't mounted into Jellyfin, the data is unplayable where it sits. To fix it, **hard
-link** the payload into a new `Courses/Will Wright - Teaches Game Design and Theory/` rather
-than copying: it's one mount, so the link costs nothing and the torrent keeps seeding. It will
-still show as `unmanaged` afterwards — `Courses/` is outside the script's library dirs by design
-— which is the correct outcome for content no arr manages.
+`Torrents/` isn't mounted into Jellyfin, the data was unplayable where it sat.
 
-**Time of the Gypsies — 2.82 GiB, never imported, blocked two ways.** It *is* in Radarr (id 246,
-monitored, `hasFile=false`, 1080p profile, 142 min), so Radarr keeps searching for it while a
-complete copy sits in `Torrents/`. It cannot import because:
+**Resolved 2026-12-15 by moving, not linking.** The payload was `mv`'d to
+`Courses/MasterClass/Will Wright - Teaches Game Design and Theory/` and the torrent removed with
+`deleteFiles=false`, deliberately ending the seed. A hardlink would have kept it seeding for
+free, but the call was that a one-off course isn't worth serving. Two things made this clean:
+the payload's `NN Title.mp4` layout already matched the convention the other classes use
+(`<Instructor> - Teaches <Subject>`), and moving within the single mount is a rename, so 5 GB
+relocated instantly and freed nothing — correctly, since it was a relocation, not a reclaim.
 
-- the release is a **5-part split** (`…Extended.Cut.Part1.mkv` … `Part5.mkv`, each with its own
-  `.srt`), and Radarr has no multi-part/stacked-file support at all; and
-- at **20.3 MB/min** it is below the 1080p profile's floors anyway (WEB 30, Bluray 40 MB/min),
-  so even as a single file it would be rejected as too small.
+Order matters if you repeat this: **move first, then remove the torrent without its data.** The
+reverse risks the torrent being gone if the move fails. Content filed under `Courses/` is
+outside the script's library dirs by design, so anything still seeding for it would keep
+reporting as `unmanaged` — correct for content no arr manages.
 
+**Time of the Gypsies — 2.82 GiB, grabbed but unimportable.** It *is* in Radarr (id 246,
+monitored, `hasFile=false`, 1080p profile, 142 min), and Radarr grabbed it twice (2026-11-07 and
+2026-11-10, The Pirate Bay via Prowlarr). It then refused to import, in its own words:
+
+```
+One or more movies expected in this release were not imported or missing
+…Extended.Cut.Part1.mkv → "File is suspected multi-part file, Radarr doesn't support this"
+                          "Unable to determine if file is a sample"      (same for Part2-Part5)
+```
+
+The release is a **5-part split**, and Radarr has no stacked-file support, so it imports nothing
+and parks the download in the queue as `completed / warning` indefinitely. That is the whole
+reason — **not** a size rejection. An earlier version of this section also blamed the 1080p
+profile's 30 MB/min floor; that was wrong. Radarr parsed the release as **`SDTV`** (`id=1,
+resolution=480`) because the title carries no resolution marker, and `SDTV` is still at Radarr's
+defaults of `min=0, pref=95, max=100` MB/min — Recyclarr only manages the 1080p and 2160p tiers
+— so 20.3 MB/min passed easily. The fact that it was grabbed at all proves the size check never
+fired.
+
+Two knock-on effects. It entered through the fallback tiers the 1080p profile keeps enabled
+below the cutoff; and because `SDTV` sits below the `HDTV-1080p` cutoff, even a successful
+import would be instantly cutoff-unmet, so Radarr would keep searching anyway.
 `Movies/Time of the Gypsies (1988)/` doesn't exist — Radarr never created it, because nothing
-was ever imported. Either join the parts into one file and import that with a size override
-(which breaks the hardlink, so it costs a second 2.82 GiB unless the torrent goes), or treat it
-like the Despecialized Edition: file it under `Movies/` by hand and unmonitor it in Radarr so it
-stops searching. Don't leave it monitored and unimportable — that's a search that can never
-succeed.
+was imported. Either join the five parts into one file and import that by hand (give the
+filename a resolution marker so it doesn't parse as SDTV again), or treat it like the
+Despecialized Edition: file it under `Movies/` manually and unmonitor it. Don't leave it
+monitored and unimportable — that is a search that can never succeed.
 
 **X2 (2003) — 2.08 GiB, the real orphan.** Not in Radarr at all, yet its `Offloads/` copy is
 named `X2 (2003) Bluray-1080p Proper.mp4` — Radarr's own naming convention. So Radarr *did*
 import and rename it, and the movie was later deleted, taking its history with it (cause 3
 above). Its only remaining library name is the `Offloads/` twin, which means it is the
 soft-deleted case: the torrent and the recycle-bin copy hold the same blob, so **the bin expiry
-will free nothing** while the torrent survives. If X2 is genuinely gone for good, remove the
-torrent; the `Offloads/` copy then expires on its own schedule and the space actually returns.
-If it isn't, re-add it to Radarr and import the existing data.
+will free nothing** while the torrent survives.
+
+**Resolved 2026-12-15 by removing both names** — the torrent with `deleteFiles=true` and the
+whole `Offloads/X2 (2003)/` folder (mp4, `.srt`, artwork, trickplay). That returned ~2.04 GiB,
+confirmed against the `df` reporting lag: `used` fell 1.58 GiB over 100 s while downloads wrote
+~0.46 GiB at 4.7 MiB/s. Had only the torrent gone, the bin would have expired later and freed
+nothing. The alternative, if the film were still wanted, was to re-add it to Radarr and import
+the existing data rather than re-download it.
+
+A verification footgun found while checking this: `find -iname '*X2*'` matches **`x265`**, so it
+flags every HEVC release on the share. Match the actual folder name (`X2 (2003)*`) instead.
 
 ## qBittorrent access
 
