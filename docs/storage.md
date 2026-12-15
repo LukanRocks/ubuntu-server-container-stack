@@ -132,19 +132,35 @@ at once:
 
 Only `df` reflects what the server actually stores.
 
-**`st_nlink` is the exception — it is accurate.** An earlier version of this document lumped the
-link count in with the inode number as "noise". That is wrong, and it matters, because it argues
-against hardlink-aware cleanup tooling that in fact works here. Verified 2026-12-15 three ways:
-a confirmed import twin reports `nlink=2`, a torrent-only file reports `nlink=1`, and a
-controlled `ln` on the share reports `nlink=2` for both names (while handing out two different
-inode numbers, as above).
+**`st_nlink` is unreliable too, and it fails in the worst possible way: inconsistently.** The
+same file reports a different link count depending on *how* you ask. Measured 2026-12-15 on one
+confirmed hardlink pair:
 
-What `nlink` cannot tell you is *where* the other names are, and that distinction is what
-matters for seeding — a file with `nlink=2` may be paired with a live library file or with an
-expiring `Offloads/` copy, and those mean opposite things. Since inode numbers are fabricated,
-you cannot resolve the other name's path either. Use **file size in bytes**, which is truthful,
-as the join key when you need to find a blob's other names; that is what
-[scripts/seed-reconcile.py](../scripts/seed-reconcile.py) does.
+| How it was queried | Reported `nlink` |
+| --- | --- |
+| `stat` on the single path | **2** (correct) |
+| `find <single path> -printf '%n'` | **2** (correct) |
+| `find <directory> -printf '%n'` over the tree | **1** (wrong) |
+| `stat` again right after reading the file | **1** (wrong) |
+
+A bulk directory walk reads cached directory-entry metadata, where the client fills in `1`; an
+individual `stat` fetches real file info. So a scan of a whole folder quietly reports every
+hardlink as unlinked, and the value can flip back after unrelated I/O.
+
+This was briefly "corrected" in this document to say `nlink` is accurate, on the strength of a
+controlled `ln` test plus individual `stat` calls — both of which happen to hit fresh metadata
+and so agree. A directory-wide scan does not. **Do not build anything on `nlink` here.**
+
+The ground truth is `df`: deleting a 1.66 GiB file that a tree scan reported as `nlink=1` freed
+**zero bytes**, proving it had a second name all along.
+
+Even where `nlink` is right it answers the wrong question: it says *how many* names exist, never
+*where*. A file with two names may be paired with a live library file or with an expiring
+`Offloads/` copy, and those mean opposite things for seeding. Since inode numbers are fabricated,
+the other name's path can't be resolved that way either. Use **file size in bytes**, which is
+truthful, as the join key when you need to find a blob's other names — that is what
+[scripts/seed-reconcile.py](../scripts/seed-reconcile.py) does, and why it touches neither
+`nlink` nor inodes.
 
 **The worked example, 2026-11-04.** `du` summed to 1.8 TB while `df` reported 1.3 TB used. That
 360 GB gap was read as "some files are stored twice", and five titles were identified as

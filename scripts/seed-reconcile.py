@@ -25,9 +25,12 @@ library hardlink is a separate name and is never affected.
 Why size and not inodes: this is a CIFS mount with nounix and no serverino, so
 the client fabricates inode numbers — the same data reports a different inode
 under each of its names. That breaks `du` dedup and `find -samefile`. st_nlink
-itself is accurate, but it only says how many names exist, not where they are,
-which is the thing that matters here. File size in bytes is truthful, so size
-is the join key throughout. See docs/storage.md.
+is no better: a bulk directory scan reports every hardlink as nlink=1 while an
+individual stat on the same file reports 2, so it flips with cache state. And
+even when right it says how many names exist, never where they are, which is
+the thing that matters here. File size in bytes is truthful, so size is the
+join key throughout, and this script reads neither nlink nor inodes. See
+docs/storage.md.
 """
 import argparse, collections, datetime, json, os, subprocess, sys
 

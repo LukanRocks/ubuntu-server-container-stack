@@ -44,7 +44,9 @@ to 90 days. While an upgraded file sits in `Offloads/`, the data still has two n
 plus recycle bin — so `nlink` is 2 and nothing looks stale, even though the library copy is
 already gone.
 
-`nlink` is accurate on this mount (see [storage.md](storage.md)), but it only reports *how many*
+Worse, `nlink` is not even trustworthy on this mount — a bulk directory scan reports every
+hardlink as `nlink=1`, while an individual `stat` on the same file reports 2 (see
+[storage.md](storage.md)). And even when it is right it only reports *how many*
 names exist, not *where*. A `nlink=2` file may be paired with a live library file or with an
 expiring `Offloads/` copy, and those mean opposite things. Inode numbers are fabricated here, so
 the other name's path can't be resolved that way either.
