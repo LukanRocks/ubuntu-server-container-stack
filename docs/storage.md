@@ -172,6 +172,13 @@ which was the only honest measurement in the whole exercise. The duplicates did 
 Before acting on any storage finding here, confirm it with `df`. If `df` doesn't agree, the
 finding is wrong.
 
+**But give it a minute.** `df` is truthful, not instant — the server reports freed space
+asynchronously. Measured 2026-12-15: deleting 3.13 GiB left `used` *unchanged* immediately
+afterwards, and only caught up about 90 seconds later, at which point it had dropped 3.0 GiB
+(the shortfall being concurrent downloads, which were running at 6.2 MiB/s). Check `df` straight
+after an `rm` and it will tell you the deletion did nothing. Wait, then re-check, and subtract
+whatever the active downloads wrote in between.
+
 Adding `serverino` to the mount options in `/etc/fstab` would make the client use the server's
 real file IDs and restore all of the above. It needs a remount, so every container binding the
 share has to be recreated — worth doing deliberately, not in passing.

@@ -79,6 +79,15 @@ scripts/seed-reconcile.py --json       # machine-readable
 scripts/seed-reconcile.py --no-report  # don't write to reports/
 ```
 
+Safety rails, in rough order of how much trouble they save:
+
+- **Refuses to run if `library` is not a live CIFS mount.** A stale mount makes every file look
+  missing and would mark all 170+ torrents stale.
+- **Aborts on any non-200 from an arr API** rather than treating a failure as an empty library.
+- **Aborts if both arrs report zero files.**
+- **Circuit breaker at 25 removals**, overridable only with `--force`.
+- Never acts on `unmanaged` torrents without `--include-unmanaged`.
+
 ## Schedule and reports
 
 Every run writes `reports/seed-reconcile-<date>_<time>.txt` — the same output as stdout, plus a
@@ -109,18 +118,56 @@ It runs in **report-only mode**. Reading a couple of reports before switching th
 only catches scale, not a wrong-but-small answer. `reports/cron.log` catches crashes and the
 preflight aborts, which the per-run report files cannot (the script exits before writing one).
 
-Safety rails, in rough order of how much trouble they save:
+## Why things land in `unmanaged`, and what to do about them
 
-- **Refuses to run if `library` is not a live CIFS mount.** A stale mount makes every file look
-  missing and would mark all 170+ torrents stale.
-- **Aborts on any non-200 from an arr API** rather than treating a failure as an empty library.
-- **Aborts if both arrs report zero files.**
-- **Circuit breaker at 25 removals**, overridable only with `--force`.
-- Never acts on `unmanaged` torrents without `--include-unmanaged`.
+`unmanaged` means "no twin in the library **and** no import record" — so the script can't prove
+an arr ever owned it, and refuses to remove it. Three different causes land here, and only the
+last is a true orphan:
 
-Because history is only read 1000 records deep, a genuinely stale torrent whose import record
-has aged out lands in `unmanaged` rather than `stale` — reported, never auto-removed. That's the
-safe direction; review that list by hand occasionally.
+1. **Never imported.** Downloaded outside the arrs, or into a folder no arr manages.
+2. **History aged out.** Only 1000 records are read.
+3. **The media was deleted from the arr**, which deletes its history rows with it. This one is
+   permanent — such a torrent can *never* be classified `stale`, because the `downloadId` link
+   that would prove ownership was destroyed along with the movie. It will sit in `unmanaged`
+   forever until someone looks at it.
+
+That third case is why this list needs an occasional human pass rather than being noise. The
+three entries as of 2026-12-15, one of each kind:
+
+**Will Wright MasterClass — 4.97 GiB, 21 files, never imported.** `Courses/` is a Jellyfin
+library with no arr root folder, so nothing automatic will ever import into it. The existing
+classes follow a `<Instructor> - Teaches <Subject>` folder pattern (Negreanu, Kasparov, Penn &
+Teller, Ivey) and there is no Will Wright folder — it was downloaded and never filed. Since
+`Torrents/` isn't mounted into Jellyfin, the data is unplayable where it sits. To fix it, **hard
+link** the payload into a new `Courses/Will Wright - Teaches Game Design and Theory/` rather
+than copying: it's one mount, so the link costs nothing and the torrent keeps seeding. It will
+still show as `unmanaged` afterwards — `Courses/` is outside the script's library dirs by design
+— which is the correct outcome for content no arr manages.
+
+**Time of the Gypsies — 2.82 GiB, never imported, blocked two ways.** It *is* in Radarr (id 246,
+monitored, `hasFile=false`, 1080p profile, 142 min), so Radarr keeps searching for it while a
+complete copy sits in `Torrents/`. It cannot import because:
+
+- the release is a **5-part split** (`…Extended.Cut.Part1.mkv` … `Part5.mkv`, each with its own
+  `.srt`), and Radarr has no multi-part/stacked-file support at all; and
+- at **20.3 MB/min** it is below the 1080p profile's floors anyway (WEB 30, Bluray 40 MB/min),
+  so even as a single file it would be rejected as too small.
+
+`Movies/Time of the Gypsies (1988)/` doesn't exist — Radarr never created it, because nothing
+was ever imported. Either join the parts into one file and import that with a size override
+(which breaks the hardlink, so it costs a second 2.82 GiB unless the torrent goes), or treat it
+like the Despecialized Edition: file it under `Movies/` by hand and unmonitor it in Radarr so it
+stops searching. Don't leave it monitored and unimportable — that's a search that can never
+succeed.
+
+**X2 (2003) — 2.08 GiB, the real orphan.** Not in Radarr at all, yet its `Offloads/` copy is
+named `X2 (2003) Bluray-1080p Proper.mp4` — Radarr's own naming convention. So Radarr *did*
+import and rename it, and the movie was later deleted, taking its history with it (cause 3
+above). Its only remaining library name is the `Offloads/` twin, which means it is the
+soft-deleted case: the torrent and the recycle-bin copy hold the same blob, so **the bin expiry
+will free nothing** while the torrent survives. If X2 is genuinely gone for good, remove the
+torrent; the `Offloads/` copy then expires on its own schedule and the space actually returns.
+If it isn't, re-add it to Radarr and import the existing data.
 
 ## qBittorrent access
 
