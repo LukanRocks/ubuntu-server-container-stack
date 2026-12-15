@@ -132,8 +132,8 @@ last is a true orphan:
    forever until someone looks at it.
 
 That third case is why this list needs an occasional human pass rather than being noise. The
-three entries found on 2026-12-15 were one of each kind, and how each was settled is a useful
-worked example — only the last of the three is still outstanding:
+three entries found on 2026-12-15 were one of each kind, and all three have since been settled.
+How each was resolved is a useful worked example:
 
 **Will Wright MasterClass — 4.97 GiB, 21 files, never imported.** `Courses/` is a Jellyfin
 library with no arr root folder, so nothing automatic will ever import into it. The existing
@@ -173,14 +173,35 @@ defaults of `min=0, pref=95, max=100` MB/min — Recyclarr only manages the 1080
 — so 20.3 MB/min passed easily. The fact that it was grabbed at all proves the size check never
 fired.
 
-Two knock-on effects. It entered through the fallback tiers the 1080p profile keeps enabled
-below the cutoff; and because `SDTV` sits below the `HDTV-1080p` cutoff, even a successful
-import would be instantly cutoff-unmet, so Radarr would keep searching anyway.
-`Movies/Time of the Gypsies (1988)/` doesn't exist — Radarr never created it, because nothing
-was imported. Either join the five parts into one file and import that by hand (give the
-filename a resolution marker so it doesn't parse as SDTV again), or treat it like the
-Despecialized Edition: file it under `Movies/` manually and unmonitor it. Don't leave it
-monitored and unimportable — that is a search that can never succeed.
+It also entered through the fallback tiers the 1080p profile keeps enabled below the cutoff, and
+because `SDTV` sits under the `HDTV-1080p` cutoff a successful import would have been instantly
+cutoff-unmet, so Radarr would have kept searching regardless.
+
+**But the multi-part rejection was only the visible half.** The deeper problem was Radarr's
+*second* message on every file — `Unable to determine if file is a sample` — which is not
+fussiness but a **read failure**. All five `.mkv` files fail at `open()` with `EINVAL`, from the
+host and from inside containers alike, via `cp`, `dd`, `head` and `ffprobe`. Every small file
+beside them (`.srt`, `.nfo`, artwork) reads fine, a 6.4 GB control movie on the same mount reads
+fine, and so does another qBittorrent-written 2 GB `.mkv` — so it is these five files, not the
+share. `stat` reports them fully allocated, and `dmesg` showed no CIFS errors, so the underlying
+SMB cause was never identified.
+
+**Resolved 2026-12-15 by deleting it**, after confirming the payload is unopenable. ~2.82 GiB
+returned (observed −2.43 GiB over 100 s with downloads writing ~0.51 GiB at 5.2 MiB/s). The
+Radarr entry was deleted with `addImportExclusion=true` so a future list import can't re-add it
+and restart the cycle, and Jellyfin dropped its items on the next scan with no manual
+intervention.
+
+Two lessons worth keeping. **`Unable to determine if file is a sample` means Radarr could not
+read the file** — treat it as a corruption signal, not noise. And verify that media is
+*readable*, not merely present, before planning any remux or manual import: a `du`/`stat`-based
+check says these files were fine, and an earlier version of this section accordingly advised
+joining the five parts into one file, which could never have worked. `ffprobe` is the cheap test.
+
+Also worth recording for anyone attempting a split-file import here: **this Jellyfin
+(12.2.20261005) did not stack the parts** under either `… - part1.mkv` or `… - cd1.mkv` naming.
+Both produced one matched `Movie` for the first part plus four stray unmatched `Video` items, so
+a stacked layout is not a working option on this version regardless of file health.
 
 **X2 (2003) — 2.08 GiB, the real orphan.** Not in Radarr at all, yet its `Offloads/` copy is
 named `X2 (2003) Bluray-1080p Proper.mp4` — Radarr's own naming convention. So Radarr *did*
