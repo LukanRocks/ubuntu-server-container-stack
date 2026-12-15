@@ -42,21 +42,32 @@ One mount buys three things:
 ├── Movies/        Jellyfin library  | Radarr root folder  /data/Movies
 ├── Shows/         Jellyfin library  | Sonarr root folder  /data/Shows
 ├── Books/         Jellyfin library
-├── Courses/       Jellyfin library
+├── Courses/       Jellyfin library  | not managed by any arr
+├── Offloads/      arr recycle bin, 90 days | Jellyfin "leaving soon" library
 ├── 3DPrinting/    Bambuddy external root
 ├── ISOs/          not mounted by any container
 ├── Manuals/       not mounted by any container
 └── Torrents/      qBittorrent, and the only place it can write
-    ├── movies/        qBittorrent category "movies"
-    ├── shows/         qBittorrent category "shows"
-    └── incomplete/    temp path; completing is a rename, same device
+    ├── incomplete/    temp path; completing is a rename, same device
+    ├── movies/        EMPTY — see below
+    └── shows/         EMPTY — see below
 ```
+
+**Downloads land flat in `Torrents/`, not in per-category folders.** The `movies` and `shows`
+categories do carry save paths of `/data/Torrents/{movies,shows}`, but Automatic Torrent
+Management Mode is off (qBittorrent's default — there is no `DisableAutoTMMByDefault` key in
+`qBittorrent.conf`), and without AutoTMM a category's save path is never applied. Every torrent
+uses `Session\DefaultSavePath=/data/Torrents/` instead, so those two folders sit empty while 150+
+release folders and loose files live at the `Torrents/` root. Nothing is broken by this — it is
+one mount, so hardlinks and atomic moves work regardless of subfolder — but do not read the two
+folders as evidence of where anything is, and do not "fix" it by enabling AutoTMM without
+checking what it would relocate.
 
 | Container | Host path | Container path |
 | --- | --- | --- |
 | qbittorrent | `library/Torrents` | `/data/Torrents` |
 | sonarr / radarr | `library` | `/data` |
-| jellyfin | `library/{Movies,Shows,Books,Courses}` | `/media/movies`, `/media/shows`, … |
+| jellyfin | `library/{Movies,Shows,Books,Courses,Offloads}` | `/media/movies`, `/media/shows`, … |
 | bambuddy | `library/3DPrinting` | `/external/3d-printing` |
 
 An arr app needs **both ends of the link** in one bind, so it mounts the whole share at
@@ -107,6 +118,76 @@ automount unit, so without starting it there is no autofs trigger and the `ls` s
 mounts nothing — it just lists an empty directory. No `systemctl enable` is needed; the
 fstab generator writes the `.wants` symlink itself, so the mount returns after a reboot.
 
+## Measuring usage: `df` is the only thing that tells the truth
+
+The share is mounted `nounix` with no `serverino` (see `findmnt -no OPTIONS library`). Without
+POSIX extensions or server-provided inode numbers, **the CIFS client invents inode numbers.**
+They are fabricated per directory entry and say nothing about file identity. That breaks, all
+at once:
+
+- `stat`'s inode number — two names for one blob report *different* inodes.
+- `du` — it deduplicates hardlinks *by inode*, so on this mount it **double-counts every
+  hardlink**. `du` reporting more than `df` is normal here and means nothing.
+- `find -samefile`, and any backup or sync tool that detects hardlinks the same way.
+
+Only `df` reflects what the server actually stores.
+
+**`st_nlink` is the exception — it is accurate.** An earlier version of this document lumped the
+link count in with the inode number as "noise". That is wrong, and it matters, because it argues
+against hardlink-aware cleanup tooling that in fact works here. Verified 2026-12-15 three ways:
+a confirmed import twin reports `nlink=2`, a torrent-only file reports `nlink=1`, and a
+controlled `ln` on the share reports `nlink=2` for both names (while handing out two different
+inode numbers, as above).
+
+What `nlink` cannot tell you is *where* the other names are, and that distinction is what
+matters for seeding — a file with `nlink=2` may be paired with a live library file or with an
+expiring `Offloads/` copy, and those mean opposite things. Since inode numbers are fabricated,
+you cannot resolve the other name's path either. Use **file size in bytes**, which is truthful,
+as the join key when you need to find a blob's other names; that is what
+[scripts/seed-reconcile.py](../scripts/seed-reconcile.py) does.
+
+**The worked example, 2026-11-04.** `du` summed to 1.8 TB while `df` reported 1.3 TB used. That
+360 GB gap was read as "some files are stored twice", and five titles were identified as
+duplicates on the strength of differing inode numbers plus `du -c` showing two copies for each
+pair. Both signals came from the same fabricated numbers, so the second confirmed nothing. The
+relink that followed created five extra hardlinks, freed **zero bytes**, and `df` never moved —
+which was the only honest measurement in the whole exercise. The duplicates did not exist.
+
+Before acting on any storage finding here, confirm it with `df`. If `df` doesn't agree, the
+finding is wrong.
+
+Adding `serverino` to the mount options in `/etc/fstab` would make the client use the server's
+real file IDs and restore all of the above. It needs a remount, so every container binding the
+share has to be recreated — worth doing deliberately, not in passing.
+
+## Hardlinks cost nothing
+
+Radarr and Sonarr import with `copyUsingHardlinks: true`, so a seeding torrent and its library
+copy are **one blob under two names** — `Torrents/…` and `Movies/…` — not two copies. That is
+the whole payoff of the single mount, and it means seeding costs no extra space.
+
+The corollary matters when reclaiming space: **the bytes die only when every name is gone.**
+Replacing an oversized file moves the old name into `Offloads/` (a rename, same blob) and the
+torrent still holds its own name. So the space returns only after *both* the recycle-bin copy
+expires and the torrent is removed. Remove the torrent and the 90-day clock does the rest;
+forget it and the space never comes back, with nothing to warn you.
+
+## Offloads/ is a retention tier, not a bin
+
+`Offloads/` is Sonarr's and Radarr's recycle bin (`recycleBin: /data/Offloads/`,
+`recycleBinCleanupDays: 90`) **and** a Jellyfin library
+([jellyfin.yaml](../compose/arr/jellyfin.yaml) mounts it at `/media/offloads`), shared with
+friends over the Tailscale node so everyone can see what is leaving soon.
+
+So: **never empty it, never run *Clean Recycle Bin*, never lower the cleanup days, never delete
+from it by hand.** The 90-day expiry is the only thing that should remove anything. Content
+there is deliberately retained for a last chance to watch.
+
+One accepted consequence: the apps use the same recycle bin for deletions *and* for files
+replaced by an upgrade, so a superseded copy also shows up in the Offload library as "leaving
+soon" for 90 days even though its title is still in the main library. That is tolerated rather
+than automated around.
+
 ## Gotchas, by symptom
 
 **An empty directory inside the container, forever.** Mount before starting a container that
@@ -133,10 +214,15 @@ is needed.
 
 ## Download and import conventions
 
-- qBittorrent categories map to `Torrents/<category>`, set in
-  `data/qbittorrent/qBittorrent/categories.json`. Add a category *and* its folder together.
+- qBittorrent categories are declared in `data/qbittorrent/qBittorrent/categories.json`, but
+  their save paths are inert while AutoTMM is off — see the note under [Layout](#layout).
+  Categories are still useful as labels; just don't expect them to place files.
 - Keep the temp path inside the same mount (`/data/Torrents/incomplete`) so completing a
   torrent stays a rename.
+- Seeding is reconciled against the library by
+  [scripts/seed-reconcile.py](../scripts/seed-reconcile.py) — see
+  [seeding.md](seeding.md) for the lifecycle it enforces and why the arrs can't do it
+  themselves.
 - Arr root folders are `/data/Movies` and `/data/Shows` — the same directories Jellyfin
   reads as `/media/movies` and `/media/shows`.
 - Never configure a remote path mapping in Sonarr/Radarr. The paths already agree; a mapping
